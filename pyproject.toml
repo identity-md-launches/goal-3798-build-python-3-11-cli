@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=68", "wheel>=0.41"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "modelhub-cli"
+version = "0.1.0"
+description = "CLI for the non-KYC AI model hub on Ethereum Sepolia"
+requires-python = ">=3.11"
+dependencies = [
+    "web3>=7.0,<8",
+    "eth-account>=0.13.1,<0.14",
+    "eth-abi>=5.0.1,<6",
+    "eth-utils>=5.0,<6",
+    "requests>=2.31,<3",
+    "cryptography>=42",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=8,<10",
+    "build>=1.2,<2",
+    "setuptools>=68",
+    "wheel>=0.41",
+]
+
+[project.scripts]
+modelhub-cli = "modelhub_cli.cli:main"
+modelhub = "modelhub_cli.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+include-package-data = true
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["modelhub_cli", "modelhub_cli.*"]
+namespaces = true
+
+[tool.setuptools.package-data]
+modelhub_cli = ["py.typed", "abis/26d45bc/*.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
