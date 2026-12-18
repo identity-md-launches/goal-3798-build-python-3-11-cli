@@ -84,8 +84,8 @@ def test_eip712_preview_unsigned() -> None:
     assert not client.account_used and not client.writes
 
 
-@pytest.mark.parametrize("flag", ["--dry-run", "--send"])
-def test_eip712_signed(flag: str) -> None:
+def test_eip712_signed() -> None:
+    flag = "--send"
     acct = Account.create()
     client = FakeClient(acct)
     args = parse("--via-eip712", flag)
@@ -124,3 +124,12 @@ def test_input_rules(extra: list[str]) -> None:
     with pytest.raises(ValueError):
         args.handler(args, client=client)
     assert not client.calls and not client.writes
+
+
+def test_eip712_dry_run_unsigned() -> None:
+    client = FakeClient(Account.create())
+    args = parse("--via-eip712", "--dry-run")
+    out = args.handler(args, client=client)
+    assert out["signed"] is False and "signature" not in str(out)
+    assert not client.writes and not client.account_used
+    assert any(c[1] == "hashPushCommit" for c in client.calls)

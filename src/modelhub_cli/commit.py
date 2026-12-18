@@ -2,7 +2,7 @@
 
 Direct mode calls ``pushCommit`` through ``client.write``. With ``--via-eip712``
 the author signs a ``PushCommit`` struct (ModelRegistry v1 domain) and the
-transaction calls ``pushCommitBySig``. Preview never signs or sends.
+transaction calls ``pushCommitBySig``. Only ``--send`` signs; preview and dry-run return unsigned typed data.
 """
 
 from __future__ import annotations
@@ -82,7 +82,9 @@ def push(args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
     chain_id = int(settings.chain_id)
     registry = str(settings.model_registry)
     mode = _mode(args)
-    signing = mode != TransactionMode.PREVIEW.value
+    # Only --send signs: a dry-run signature would be a relayable authorization
+    # disclosed in output and to the RPC node through eth_call.
+    signing = mode == TransactionMode.SEND.value
 
     expected = eip712.domain_separator(chain_id, registry)
     actual = _as_bytes(client.call("ModelRegistry", "DOMAIN_SEPARATOR"))
@@ -103,7 +105,7 @@ def push(args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
         "signer": signer, "nonce": nonce, "roleEpoch": epoch, "deadline": deadline,
         "digest": _hex(digest),
     }
-    if not signing:
+    if mode == TransactionMode.PREVIEW.value:
         out["typedData"] = eip712.typed_data(msg, chain_id, registry)
         out["signed"] = False
         return to_jsonable(out)  # type: ignore[no-any-return]
@@ -113,6 +115,10 @@ def push(args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
     if chain_digest != digest:
         raise CommitError(
             f"hashPushCommit mismatch: chain {_hex(chain_digest)} != local {_hex(digest)}")
+    if not signing:
+        out["typedData"] = eip712.typed_data(msg, chain_id, registry)
+        out["signed"] = False
+        return to_jsonable(out)  # type: ignore[no-any-return]
     signature = eip712.sign(msg, chain_id, registry, account)
     result = client.write("ModelRegistry", "pushCommitBySig", repo_id, parent_hash, cid, uri,
                           signer, deadline, signature)
