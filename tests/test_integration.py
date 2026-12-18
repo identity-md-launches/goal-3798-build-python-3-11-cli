@@ -85,6 +85,7 @@ def test_manifest_build_verify_and_pin_dry_run(
     model.mkdir()
     (model / "model.safetensors").write_bytes(b"\x01" * 4096)
     (model / "config.json").write_text("{}")
+    (tmp_path / "README.md").write_text("Synthetic model card")
     out = tmp_path / "manifest.json"
     code, _, err = _run(["manifest", "build", str(model), "--out", str(out),
                          "--slug", "acme/test-model"], capsys)
@@ -97,6 +98,8 @@ def test_manifest_build_verify_and_pin_dry_run(
     code, pinned, err = _run(["pin", str(out), "--provider", "dry-run"], capsys)
     assert code == 0, err
     assert "manifestCID" in json.dumps(pinned)
+    assert pinned["readme"] == "included"
+    assert {f["name"] for f in pinned["files"]} == {"manifest.json", "README.md"}
 
 
 def test_previews_over_fake_client(fake: FakeClient, capsys: pytest.CaptureFixture[str]) -> None:
@@ -118,7 +121,8 @@ def test_previews_over_fake_client(fake: FakeClient, capsys: pytest.CaptureFixtu
         assert "txHash" not in json.dumps(out)
     assert not fake.signed
     code, out, err = _run(["staking", "status"], capsys)
-    assert code == 0 and "REL-01" in err and out["supportedStablecoins"][0]["decimals"] == 6
+    assert code == 0 and out["supportedStablecoins"][0]["decimals"] == 6
+    assert all(issue in err for issue in ("REL-01", "same-commit voting", "SS-02", "SS-06"))
 
 
 def _node(chain_id: int = SEPOLIA_CHAIN_ID) -> MagicMock:

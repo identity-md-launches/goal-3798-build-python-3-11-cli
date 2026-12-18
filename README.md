@@ -56,7 +56,8 @@ modelhub manifest verify manifest.json ./model
 The `modelhub.manifest/1` JSON includes repository metadata, links, hardware,
 builds or quantizations, and indexed shards with relative paths, byte counts,
 and SHA-256 checksums. Root files form the `default` build; each immediate
-subdirectory forms another build, including its nested files. Verification
+subdirectory forms another build, including its nested files. Root files together
+with a nonempty `default/` subdirectory are rejected as a naming conflict. Verification
 reports missing, unexpected, size-mismatched, and checksum-mismatched shards.
 Symlinks and path escapes are rejected.
 
@@ -87,8 +88,10 @@ directory; other regular files are included.
 
 ## Pin a manifest and README
 
-Pass `--readme` explicitly to include the README; model weights are not uploaded
-by this command.
+A regular, non-symlink `README.md` beside the manifest is included automatically.
+Use `--readme PATH` to override it; the override must exist. Symlinks and
+non-regular candidates are rejected. No parent directories are searched. Without
+a sibling or override, only the manifest is bundled; model weights are never uploaded.
 
 ```sh
 modelhub pin manifest.json --provider dry-run --readme ./model/README.md
@@ -276,7 +279,8 @@ Contract string limits count UTF-8 bytes, not displayed characters.
 
 Adjacent slug separators are allowed. A slug is not a safe filesystem path.
 The contract bounds the manifest identifier, not the manifest file size or its
-contents. Local manifest policy separately limits serialized JSON to 16 MiB,
+contents. Local manifest policy limits the exact written UTF-8 JSON (including indentation
+and trailing newline), and input files on verification, to 16 MiB,
 256 builds, 100,000 shards, and 64 fields each for links and hardware. Names,
 licenses, and build names are limited to 256 bytes; descriptions and scalar
 string metadata values to 8192; repository base text to 128; shard paths to
