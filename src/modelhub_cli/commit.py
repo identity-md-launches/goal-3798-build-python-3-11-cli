@@ -64,20 +64,25 @@ def push(args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
     parent_hash = parse_bytes32(args.parent_hash, "--parent-hash")
     cid = validate_cid(args.manifest_cid)
     uri = validate_uri(args.changelog_uri or "")
+    via_eip712 = getattr(args, "via_eip712", False)
+    if via_eip712:
+        seconds = getattr(args, "deadline_seconds", None)
+        if seconds is None:
+            seconds = DEFAULT_DEADLINE_SECONDS
+        if not 1 <= seconds <= MAX_DEADLINE_SECONDS:
+            raise ValueError(f"--deadline-seconds must be 1-{MAX_DEADLINE_SECONDS}")
+
     if client is None:
         from . import chain
 
         client = chain.client_from_args(args)
     from .chain import to_jsonable
 
-    if not getattr(args, "via_eip712", False):
+    if not via_eip712:
         result = client.write("ModelRegistry", "pushCommit", repo_id, parent_hash, cid, uri)
         return {"ok": True, "command": "commit push", "via": "direct",
                 "result": to_jsonable(result)}
 
-    seconds = int(getattr(args, "deadline_seconds", None) or DEFAULT_DEADLINE_SECONDS)
-    if not 1 <= seconds <= MAX_DEADLINE_SECONDS:
-        raise ValueError(f"--deadline-seconds must be 1-{MAX_DEADLINE_SECONDS}")
     settings = getattr(client, "settings", None) or resolve(args)
     chain_id = int(settings.chain_id)
     registry = str(settings.model_registry)
@@ -86,6 +91,8 @@ def push(args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
     # disclosed in output and to the RPC node through eth_call.
     signing = mode == TransactionMode.SEND.value
 
+    # ChainClient pins subsequent registry reads to this block.
+    _, timestamp = client.latest_block()
     expected = eip712.domain_separator(chain_id, registry)
     actual = _as_bytes(client.call("ModelRegistry", "DOMAIN_SEPARATOR"))
     if actual != expected:
@@ -96,7 +103,6 @@ def push(args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
     signer = account.address if account is not None else client.sender()
     nonce = int(client.call("ModelRegistry", "nonces", repo_id, signer))
     epoch = int(client.call("ModelRegistry", "roleEpoch", repo_id))
-    _, timestamp = client.latest_block()
     deadline = int(timestamp) + seconds
     msg = eip712.PushCommit(repo_id, parent_hash, cid, uri, signer, nonce, deadline, epoch)
     digest = eip712.digest(msg, chain_id, registry)
@@ -109,6 +115,12 @@ def push(args: argparse.Namespace, *, client: Any = None) -> dict[str, Any]:
         out["typedData"] = eip712.typed_data(msg, chain_id, registry)
         out["signed"] = False
         return to_jsonable(out)  # type: ignore[no-any-return]
+
+    head = _as_bytes(client.call("ModelRegistry", "headOf", repo_id))
+    if head != parent_hash:
+        raise CommitError(f"--parent-hash mismatch: headOf is {_hex(head)}")
+    if not client.call("ModelRegistry", "isRepoWriter", repo_id, signer):
+        raise CommitError(f"isRepoWriter denied: {signer} is not a repository writer")
 
     chain_digest = _as_bytes(client.call(
         "ModelRegistry", "hashPushCommit", repo_id, parent_hash, cid, uri, signer, deadline))

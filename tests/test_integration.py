@@ -62,7 +62,7 @@ class FakeClient:
             "supportedStablecoinCount": 1, "supportedStablecoinAt": TOKEN,
             "isSupportedStablecoin": True, "stablecoinDecimals": 6, "minStakeFor": 10**6,
             "DOMAIN_SEPARATOR": eip712.domain_separator(SEPOLIA_CHAIN_ID, MODEL_REGISTRY_ADDRESS),
-            "nonces": 0, "roleEpoch": 0,
+            "nonces": 0, "roleEpoch": 0, "headOf": bytes(32), "isRepoWriter": True,
         }
         return values[fn]
 
@@ -144,6 +144,10 @@ def test_no_broadcast_or_signature_without_send(mode: TransactionMode) -> None:
 def test_eip712_dry_run_never_signs(capsys: pytest.CaptureFixture[str],
                                     monkeypatch: pytest.MonkeyPatch) -> None:
     client = FakeClient(TransactionMode.DRY_RUN)
+    sender = Account.create().address
+    public_client = chain.ChainClient(_settings(TransactionMode.DRY_RUN, sender=sender), environ={})
+    monkeypatch.setattr(client, "sender", public_client.sender)
+    monkeypatch.setattr(eip712, "sign", MagicMock(side_effect=AssertionError("unexpected sign")))
     client.call = lambda c, fn, *a: (  # type: ignore[method-assign]
         eip712.digest(eip712.PushCommit(*a[:5], 0, a[5], 0), SEPOLIA_CHAIN_ID,
                       MODEL_REGISTRY_ADDRESS)
@@ -151,9 +155,11 @@ def test_eip712_dry_run_never_signs(capsys: pytest.CaptureFixture[str],
     client.write = MagicMock()  # type: ignore[method-assign]
     monkeypatch.setattr(chain, "client_from_args", lambda args: client)
     code, out, err = _run(["commit", "push", "--repo-id", REPO, "--parent-hash", PARENT,
-                           "--manifest-cid", "bafy", "--via-eip712", "--dry-run"], capsys)
+                           "--manifest-cid", "bafy", "--via-eip712", "--dry-run",
+                           "--sender", sender], capsys)
     assert code == 0, err
     assert out["signed"] is False and not client.signed
+    assert out["signer"] == sender and out["typedData"]["primaryType"] == "PushCommit"
     client.write.assert_not_called()
 
 

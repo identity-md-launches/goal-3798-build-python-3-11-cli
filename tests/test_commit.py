@@ -22,6 +22,9 @@ class FakeClient:
         self._account = account
         self.domain = domain or eip712.domain_separator(SEPOLIA_CHAIN_ID, MODEL_REGISTRY_ADDRESS)
         self.bad_digest = bad_digest
+        self.head = bytes(32)
+        self.writer = True
+        self.public_sender: str | None = None
         self.calls: list[tuple[Any, ...]] = []
         self.writes: list[tuple[Any, ...]] = []
         self.account_used = False
@@ -34,6 +37,12 @@ class FakeClient:
             return 3
         if fn == "roleEpoch":
             return 2
+        if fn == "headOf":
+            assert args == (bytes.fromhex(REPO[2:]),)
+            return self.head
+        if fn == "isRepoWriter":
+            assert args == (bytes.fromhex(REPO[2:]), self.sender())
+            return self.writer
         if fn == "hashPushCommit":
             r, p, c, u, s, d = args
             msg = eip712.PushCommit(r, p, c, u, s, 3, d, 2)
@@ -51,9 +60,10 @@ class FakeClient:
         return self._account
 
     def sender(self) -> str:
-        return self._account.address
+        return self.public_sender or self._account.address
 
     def latest_block(self) -> tuple[int, int]:
+        self.calls.append(("client", "latest_block"))
         return 100, 1_700_000_000
 
 
@@ -62,6 +72,14 @@ def parse(*extra: str) -> argparse.Namespace:
     commit.register(parser.add_subparsers())
     return parser.parse_args(["commit", "push", "--repo-id", REPO, "--parent-hash", PARENT,
                               "--manifest-cid", "bafycid", *extra])
+
+
+@pytest.fixture
+def no_sign(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        pytest.fail("unexpected EIP-712 signature")
+
+    monkeypatch.setattr(eip712, "sign", forbidden)
 
 
 def test_direct_push() -> None:
@@ -74,7 +92,7 @@ def test_direct_push() -> None:
     assert not client.account_used
 
 
-def test_eip712_preview_unsigned() -> None:
+def test_eip712_preview_unsigned(no_sign: None) -> None:
     client = FakeClient(Account.create())
     args = parse("--via-eip712", "--deadline-seconds", "60")
     out = args.handler(args, client=client)
@@ -97,17 +115,19 @@ def test_eip712_signed() -> None:
     assert eip712.recover(msg, SEPOLIA_CHAIN_ID, MODEL_REGISTRY_ADDRESS, wargs[6]) == acct.address
 
 
-def test_refused_domain() -> None:
+@pytest.mark.parametrize("flag", ["--dry-run", "--send"])
+def test_refused_domain(flag: str, no_sign: None) -> None:
     client = FakeClient(Account.create(), domain=b"\x01" * 32)
-    args = parse("--via-eip712", "--send")
+    args = parse("--via-eip712", flag)
     with pytest.raises(RuntimeError, match="DOMAIN_SEPARATOR"):
         args.handler(args, client=client)
     assert not client.writes and not client.account_used
 
 
-def test_digest_mismatch() -> None:
+@pytest.mark.parametrize("flag", ["--dry-run", "--send"])
+def test_digest_mismatch(flag: str, no_sign: None) -> None:
     client = FakeClient(Account.create(), bad_digest=True)
-    args = parse("--via-eip712", "--send")
+    args = parse("--via-eip712", flag)
     with pytest.raises(RuntimeError, match="hashPushCommit"):
         args.handler(args, client=client)
     assert not client.writes
@@ -126,10 +146,58 @@ def test_input_rules(extra: list[str]) -> None:
     assert not client.calls and not client.writes
 
 
-def test_eip712_dry_run_unsigned() -> None:
-    client = FakeClient(Account.create())
-    args = parse("--via-eip712", "--dry-run")
+def test_eip712_dry_run_unsigned(no_sign: None) -> None:
+    client = FakeClient()
+    client.public_sender = Account.create().address
+    args = parse("--via-eip712", "--dry-run", "--sender", client.public_sender)
     out = args.handler(args, client=client)
+    assert out["typedData"]["message"]["signer"] == client.public_sender
     assert out["signed"] is False and "signature" not in str(out)
     assert not client.writes and not client.account_used
     assert any(c[1] == "hashPushCommit" for c in client.calls)
+
+
+@pytest.mark.parametrize("flag", [[], ["--dry-run"], ["--send"]])
+@pytest.mark.parametrize("seconds", ["0", "-1", "604801"])
+def test_zero_deadline_rejected(flag: list[str], seconds: str, no_sign: None) -> None:
+    client = FakeClient()
+    args = parse("--via-eip712", "--deadline-seconds", seconds, *flag)
+    with pytest.raises(ValueError, match="--deadline-seconds"):
+        args.handler(args, client=client)
+    assert not client.calls and not client.account_used and not client.writes
+
+
+@pytest.mark.parametrize("extra,seconds", [
+    ([], 3600), (["--deadline-seconds", "1"], 1), (["--deadline-seconds", "604800"], 604800),
+])
+@pytest.mark.parametrize("flag", [[], ["--dry-run"], ["--send"]])
+def test_snapshot_before_reads(extra: list[str], seconds: int, flag: list[str]) -> None:
+    client = FakeClient(Account.create())
+    args = parse("--via-eip712", *extra, *flag)
+    out = args.handler(args, client=client)
+    names = [call[1] for call in client.calls]
+    assert names[0] == "latest_block"
+    expected = ["DOMAIN_SEPARATOR", "nonces", "roleEpoch"]
+    if flag:
+        expected.extend(["headOf", "isRepoWriter", "hashPushCommit"])
+    assert sorted(names[1:]) == sorted(expected)
+    assert out["deadline"] == 1_700_000_000 + seconds
+    if "--send" in flag:
+        assert client.writes[0][-2] == out["deadline"]
+    else:
+        assert out["typedData"]["message"]["deadline"] == out["deadline"]
+        assert not client.account_used and not client.writes
+
+
+@pytest.mark.parametrize("flag", ["--dry-run", "--send"])
+@pytest.mark.parametrize("failure", ["headOf", "isRepoWriter"])
+def test_commit_preconditions(flag: str, failure: str, no_sign: None) -> None:
+    client = FakeClient(Account.create())
+    if failure == "headOf":
+        client.head = bytes.fromhex("ab" * 32)
+    else:
+        client.writer = False
+    args = parse("--via-eip712", flag)
+    with pytest.raises(commit.CommitError, match=failure):
+        args.handler(args, client=client)
+    assert not client.writes

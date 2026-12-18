@@ -30,9 +30,10 @@ Direct transaction previews encode calldata offline. EIP-712 preview and adapter
 validation can require RPC reads; preview does not mean every command is offline.
 `manifest build` writes its local output file, and `manifest verify` works offline.
 
-- `--dry-run` simulates chain writes and estimates gas without broadcasting.
-  Supply an RPC URL and public sender. EIP-712 dry-run also requires a private
-  key and signs the typed message before simulation; treat its output as sensitive.
+- For direct transactions, `--dry-run` simulates the write and estimates gas
+  without broadcasting. Supply an RPC URL and public sender. For EIP-712
+  commits, a public `--sender` and RPC access suffice for unsigned checks.
+  No private key is needed and no gas estimate is produced.
 - `--send` allows signing and broadcasting a transaction, or uploading a pin
   bundle. Chain sends need a funded Sepolia account configured through
   `MODELHUB_PRIVATE_KEY`. There is no private-key command-line option.
@@ -137,16 +138,21 @@ modelhub commit push --repo-id "$REPO_ID" --parent-hash "$PARENT_HASH" \
   --manifest-cid "$MANIFEST_CID" --send
 modelhub commit push --repo-id "$REPO_ID" --parent-hash "$PARENT_HASH" \
   --manifest-cid "$MANIFEST_CID" --via-eip712 --sender "$SENDER" \
-  --deadline-seconds 3600
+  --deadline-seconds 3600 --dry-run
 ```
 
-Direct submission uses `pushCommit`. `--via-eip712` uses ModelRegistry domain
-version `1`, the selected registry and Sepolia chain ID, and reads the signer
-nonce, role epoch, and latest block time to prepare `pushCommitBySig`. Preview
-prints unsigned typed data; `--dry-run` signs and simulates; `--send` signs and
-broadcasts. Deadline validity defaults to 3600 seconds and is bounded to 1–604800
-seconds. Refresh head, nonce, epoch, and deadline before submission. The sender
-must have owner/maintainer authority. `--changelog-uri` defaults to empty.
+Direct submission uses `pushCommit`. With `--via-eip712`, the CLI checks the
+ModelRegistry v1 domain for Sepolia and the selected registry, then reads the
+signer's nonce and role epoch at the same block. The deadline is that block's
+timestamp plus `--deadline-seconds`. Omit the option for 3600 seconds. Explicit
+values must be integers from 1 through 604800 inclusive. Zero is rejected.
+
+Preview returns unsigned `typedData`. Both `--dry-run` and `--send` also check
+that `headOf` matches the parent, `isRepoWriter` permits the signer, and
+`hashPushCommit` matches the local digest at that block. Dry-run returns unsigned
+`typedData` without simulating `pushCommitBySig`. Only `--send` signs and submits
+that call. State can change after the checks, so refresh the parent before
+submission. `--changelog-uri` defaults to empty.
 
 ## Submit attestations and benchmarks
 
