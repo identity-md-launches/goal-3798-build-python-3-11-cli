@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 import json
 import os
 import re
@@ -123,7 +124,7 @@ def build_manifest(
     if checked_hardware:
         result["hardware"] = checked_hardware
     result[output_key] = entries
-    _serialized(result)
+    serialize_manifest(result)
     return result
 
 
@@ -136,9 +137,10 @@ def verify_manifest(
     """Verify shard paths, sizes, and SHA-256 digests without network access."""
 
     root = _directory(directory)
-    _serialized(manifest)
+    serialize_manifest(manifest)
     if manifest.get("schema") != SCHEMA:
         raise ValueError(f"manifest schema must be {SCHEMA!r}")
+    _validate_loaded(manifest)
     collection = _manifest_collection(manifest)
     listed: set[str] = set()
     missing: list[str] = []
@@ -155,7 +157,8 @@ def verify_manifest(
         for shard in shards:
             if not isinstance(shard, Mapping):
                 raise ValueError("each shard must be an object")
-            if shard.get("index") != expected_index:
+            index = shard.get("index")
+            if not isinstance(index, int) or isinstance(index, bool) or index != expected_index:
                 raise ValueError("shard indexes must be contiguous and start at zero within each build")
             expected_index += 1
             relative = _safe_relative(shard.get("path"))
@@ -185,7 +188,7 @@ def verify_manifest(
     excluded = {_resolved_optional(root, value) for value in exclude_paths}
     metadata_path = root / "modelhub.json"
     excluded.add(metadata_path.resolve(strict=False))
-    actual = {relative for files in _scan_groups(root, excluded).values() for relative, _ in files}
+    actual = {relative for _, relative, _ in _scan_files(root, excluded)}
     unlisted = sorted(actual - listed)
     missing.sort()
     result: dict[str, Any] = {
@@ -235,19 +238,14 @@ def _handle_build(args: argparse.Namespace) -> dict[str, Any]:
         base=args.base,
         exclude_paths=(out,),
     )
-    payload = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    out.write_text(payload, encoding="utf-8")
+    payload = serialize_manifest(manifest)
+    out.write_bytes(payload)
     return {"ok": True, "out": str(out), "manifest": manifest}
 
 
 def _handle_verify(args: argparse.Namespace) -> dict[str, Any]:
     path = Path(args.manifest)
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise ValueError(f"invalid manifest JSON in {path}: {exc.msg}") from exc
-    if not isinstance(value, dict):
-        raise ValueError("manifest JSON must contain an object")
+    value = load_manifest(path)
     return verify_manifest(value, args.directory, exclude_paths=(path,))
 
 
@@ -340,20 +338,29 @@ def _build_definitions(metadata: Mapping[str, Any]) -> tuple[dict[str, Mapping[s
     return definitions, output_key
 
 
-def _scan_groups(root: Path, excluded: set[Path]) -> dict[str, list[tuple[str, Path]]]:
-    groups: dict[str, list[tuple[str, Path]]] = {"default": []}
-    for child in sorted(root.iterdir(), key=lambda path: path.name):
+def _walk_error(exc: OSError) -> None:
+    raise ValueError(f"cannot read model directory: {exc}") from exc
+
+
+def _scan_files(root: Path, excluded: set[Path]) -> list[tuple[str | None, str, Path]]:
+    """Return ``(group, relative, path)``; group is None for root-level files."""
+
+    found: list[tuple[str | None, str, Path]] = []
+    try:
+        children = sorted(root.iterdir(), key=lambda path: path.name)
+    except OSError as exc:
+        raise ValueError(f"cannot read model directory: {exc}") from exc
+    for child in children:
         if child.is_symlink():
             raise ValueError(f"symlinks are not allowed in model directories: {child}")
         resolved = child.resolve(strict=True)
         if resolved in excluded or child.name in _RESERVED_FILES:
             continue
         if child.is_file():
-            relative = _relative_path(root, child)
-            groups["default"].append((relative, child))
+            found.append((None, _relative_path(root, child), child))
         elif child.is_dir():
-            files: list[tuple[str, Path]] = []
-            for current, dir_names, file_names in os.walk(child, followlinks=False):
+            files: list[tuple[str | None, str, Path]] = []
+            for current, dir_names, file_names in os.walk(child, onerror=_walk_error, followlinks=False):
                 current_path = Path(current)
                 dir_names.sort()
                 file_names.sort()
@@ -369,12 +376,27 @@ def _scan_groups(root: Path, excluded: set[Path]) -> dict[str, list[tuple[str, P
                         continue
                     if not path.is_file():
                         raise ValueError(f"non-regular shard is not allowed: {path}")
-                    files.append((_relative_path(root, path), path))
-            groups[child.name] = sorted(files, key=lambda pair: pair[0])
+                    files.append((child.name, _relative_path(root, path), path))
+            found.extend(sorted(files, key=lambda item: item[1]))
         else:
             raise ValueError(f"non-regular entry is not allowed: {child}")
-    if not groups["default"]:
-        del groups["default"]
+    return found
+
+
+def _scan_groups(root: Path, excluded: set[Path]) -> dict[str, list[tuple[str, Path]]]:
+    groups: dict[str, list[tuple[str, Path]]] = {}
+    root_files: list[tuple[str, Path]] = []
+    for group, relative, path in _scan_files(root, excluded):
+        if group is None:
+            root_files.append((relative, path))
+        else:
+            groups.setdefault(group, []).append((relative, path))
+    if root_files:
+        if "default" in groups:
+            raise ValueError(
+                "naming conflict: root-level files and a 'default' subdirectory both map to build 'default'"
+            )
+        groups["default"] = root_files
     return groups
 
 
@@ -440,11 +462,87 @@ def _manifest_collection(manifest: Mapping[str, Any]) -> list[Any]:
     return manifest[present[0]]
 
 
-def _serialized(value: Mapping[str, Any]) -> bytes:
+def serialize_manifest(value: Mapping[str, Any]) -> bytes:
+    """Return the exact UTF-8 bytes written for *value*, enforcing MAX_MANIFEST_BYTES."""
+
     try:
-        payload = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        text = json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
     except (TypeError, ValueError) as exc:
         raise ValueError(f"manifest is not valid JSON: {exc}") from exc
+    payload = text.encode("utf-8")
     if len(payload) > MAX_MANIFEST_BYTES:
         raise ValueError(f"serialized manifest exceeds MAX_MANIFEST_BYTES ({MAX_MANIFEST_BYTES})")
     return payload
+
+
+def _reject_constant(name: str) -> Any:
+    raise ValueError(f"non-finite number {name} is not allowed in manifest JSON")
+
+
+def load_manifest(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Read a manifest file, bounding its size before parsing."""
+
+    source = Path(path)
+    try:
+        with source.open("rb") as stream:
+            raw = stream.read(MAX_MANIFEST_BYTES + 1)
+    except OSError as exc:
+        raise ValueError(f"cannot read manifest {source}: {exc}") from exc
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise ValueError(f"manifest file exceeds MAX_MANIFEST_BYTES ({MAX_MANIFEST_BYTES})")
+    try:
+        value = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"manifest {source} is not valid UTF-8") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid manifest JSON in {source}: {exc.msg}") from exc
+    if not isinstance(value, dict):
+        raise ValueError("manifest JSON must contain an object")
+    return value
+
+
+def _check_finite(value: Any) -> None:
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("manifest contains a non-finite number")
+    if isinstance(value, Mapping):
+        for item in value.values():
+            _check_finite(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_finite(item)
+
+
+def _validate_loaded(manifest: Mapping[str, Any]) -> None:
+    """Apply build-time bounds to a manifest loaded for verification."""
+
+    _check_finite(manifest)
+    repo = manifest.get("repo")
+    if not isinstance(repo, Mapping):
+        raise ValueError("manifest 'repo' must be an object")
+    _validate_repo(repo)
+    _validate_object("links", manifest.get("links"), MAX_LINKS)
+    _validate_object("hardware", manifest.get("hardware"), MAX_HARDWARE_FIELDS)
+    collection = _manifest_collection(manifest)
+    if len(collection) > MAX_BUILDS:
+        raise ValueError(f"build count exceeds MAX_BUILDS ({MAX_BUILDS})")
+    names: set[str] = set()
+    total = 0
+    for entry in collection:
+        if not isinstance(entry, Mapping):
+            raise ValueError("each build must be an object")
+        name = entry.get("name")
+        _bounded_string("build name", name, MAX_BUILD_NAME_BYTES, allow_empty=False)
+        if name in names:
+            raise ValueError(f"duplicate build name: {name}")
+        names.add(name)
+        for key, pattern in (("infoHashV1", INFO_HASH_V1_PATTERN), ("infoHashV2", INFO_HASH_V2_PATTERN)):
+            if key in entry:
+                value = entry[key]
+                if not isinstance(value, str) or pattern.fullmatch(value) is None:
+                    raise ValueError(f"{name}.{key} is not a valid infoHash")
+        shards = entry.get("shards")
+        if not isinstance(shards, list):
+            raise ValueError("each build must contain a shards array")
+        total += len(shards)
+        if total > MAX_SHARDS:
+            raise ValueError(f"shard count exceeds MAX_SHARDS ({MAX_SHARDS})")
