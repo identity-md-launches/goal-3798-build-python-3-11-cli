@@ -17,6 +17,7 @@ import base64
 import hashlib
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any, Final, Mapping
 
@@ -58,6 +59,20 @@ def check_cid(cid: object) -> str:
     return cid
 
 
+def select_readme(manifest_path: str | Path, readme_path: str | Path | None) -> Path | None:
+    """Select only the explicit README or the manifest's immediate sibling."""
+    candidate = Path(readme_path) if readme_path is not None else Path(manifest_path).parent / README_NAME
+    try:
+        mode = candidate.lstat().st_mode
+    except FileNotFoundError:
+        if readme_path is not None:
+            raise
+        return None
+    if not stat.S_ISREG(mode):
+        raise ValueError(f"README must be a regular file, not a symlink: {candidate}")
+    return candidate
+
+
 def load_bundle(manifest_path: str | Path, readme_path: str | Path | None = None) -> dict[str, bytes]:
     """Read and check the manifest (schema field) and optional README; return name->bytes."""
 
@@ -69,8 +84,9 @@ def load_bundle(manifest_path: str | Path, readme_path: str | Path | None = None
     if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
         raise ValueError(f"manifest schema must be {SCHEMA!r}")
     files: dict[str, bytes] = {MANIFEST_NAME: data}
-    if readme_path is not None:
-        files[README_NAME] = Path(readme_path).read_bytes()
+    selected = select_readme(manifest_path, readme_path)
+    if selected is not None:
+        files[README_NAME] = selected.read_bytes()
     return files
 
 
@@ -124,6 +140,7 @@ def pin_ipfs(
             "uploaded": False,
             "wouldUpload": {"endpoint": url, "files": _summary(files)},
             "manifestCID": None,
+            "receipt": None,
             "message": "pass --send to upload",
         }
     sess = session if session is not None else _default_session()
@@ -201,6 +218,7 @@ def pin_arweave(
             "uploaded": False,
             "wouldUpload": {"gateway": gateway, "bundle": arweave.bundle_preview(files, index=MANIFEST_NAME)},
             "manifestCID": None,
+            "receipt": None,
             "message": "pass --send to upload",
         }
     if not wallet_path:
@@ -208,6 +226,12 @@ def pin_arweave(
     wallet = load_wallet(wallet_path)
     receipt = arweave.upload_bundle(files, wallet=wallet, gateway=gateway, index=MANIFEST_NAME, session=session)
     cid = check_cid(receipt.get("id") if isinstance(receipt, Mapping) else None)
+    returned_files = receipt.get("files")
+    if not isinstance(returned_files, Mapping) or any(
+        not isinstance(returned_files.get(name), str) or not returned_files[name]
+        for name in files
+    ):
+        raise PinError("Arweave receipt is missing uploaded files")
     return {
         "ok": True,
         "provider": "arweave",
@@ -223,20 +247,25 @@ def run(args: argparse.Namespace, environ: Mapping[str, str] | None = None, sess
 
     env = os.environ if environ is None else environ
     files = load_bundle(args.manifest, getattr(args, "readme", None))
+    def finish(result: dict[str, Any]) -> dict[str, Any]:
+        result["readme"] = "included" if README_NAME in files else "omitted: no sibling README.md; manifest only"
+        return result
+
     send = getattr(args, "mode", TransactionMode.PREVIEW) == TransactionMode.SEND
     provider = args.provider
     if provider == "dry-run":
-        return pin_dry_run(files)
+        return finish(pin_dry_run(files))
     if provider == "ipfs":
         api = getattr(args, "ipfs_api", None) or env.get(ENV_IPFS_API)
         if not api:
             raise ValueError(f"pass --ipfs-api or set {ENV_IPFS_API}")
-        return pin_ipfs(files, api=api, token=env.get(ENV_IPFS_TOKEN) or None, send=send, session=session)
+        return finish(pin_ipfs(files, api=api, token=env.get(ENV_IPFS_TOKEN) or None, send=send, session=session))
     if provider == "arweave":
         wallet = getattr(args, "arweave_wallet", None) or env.get(ENV_ARWEAVE_WALLET)
         gateway = getattr(args, "arweave_gateway", None) or env.get(ENV_ARWEAVE_GATEWAY) or DEFAULT_ARWEAVE_GATEWAY
-        return pin_arweave(files, wallet_path=wallet, gateway=gateway, send=send, session=session)
+        return finish(pin_arweave(files, wallet_path=wallet, gateway=gateway, send=send, session=session))
     raise ValueError(f"unknown provider {provider!r}; choose one of {', '.join(PROVIDERS)}")
+
 
 
 def _handler(args: argparse.Namespace) -> dict[str, Any]:
